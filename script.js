@@ -606,17 +606,18 @@ function renderSecciones() {
 
 /**
  * Configura y gestiona la pantalla de carga inicial.
- * Muestra un fondo negro con el logo centrado y lo desvanece al cargar,
- * respetando un tiempo mínimo de visibilidad.
+ * Muestra un fondo negro con el logo centrado y lo desvanece cuando se
+ * invoca la función devuelta, respetando un tiempo mínimo de visibilidad.
+ * @returns {Function} - Oculta la pantalla de carga.
  */
 function setupLoader() {
   const loader = document.getElementById("loader");
-  if (!loader) return;
+  if (!loader) return () => {};
 
   const minDisplayTime = 900; // milisegundos: mínimo visible 1.5s
   const startTime = performance.now();
 
-  const hideLoader = () => {
+  return () => {
     const elapsed = performance.now() - startTime;
     const remainingTime = Math.max(0, minDisplayTime - elapsed);
 
@@ -628,12 +629,6 @@ function setupLoader() {
       }, 800); // tiempo de transición CSS
     }, remainingTime);
   };
-
-  if (document.readyState === 'complete') {
-    hideLoader();
-  } else {
-    window.addEventListener("load", hideLoader);
-  }
 }
 
 /**
@@ -714,87 +709,161 @@ window.addEventListener("scroll", () => {
 
 // Inicialización del menú interactivo
 
-async function loadMenuData() {
-  try {
-    let excelFile = 'menu_pehuen.xlsx';
-    const path = window.location.pathname;
+// Planilla publicada: fuente principal de productos, detalles y precios
+const SHEET_URL = "https://docs.google.com/spreadsheets/d/1k5UBPWUHt8U823XRciNvmbAs9ZosDqh2hHkiBlF6v6Q/export?format=xlsx";
+const SHEET_TIMEOUT_MS = 6000;
 
-    if (path.includes('/pehuen/')) {
-      excelFile = '../menu_pehuen.xlsx';
-    } else if (path.includes('/parador/')) {
-      excelFile = '../menu_parador.xlsx';
-    }
+// Nombres de hojas y columnas de descripciones de cada fuente
+const FORMATO_PLANILLA = {
+  hojaDescripciones: "Descripciones",
+  colCarta: "Carta",
+  colCategoria: "Categoría",
+  colSubcategoria: "Subcategoría",
+  colDescripcion: "Descripción",
+};
+const FORMATO_RESPALDO = {
+  hojaMenu: "menu",
+  hojaDescripciones: "descripciones",
+  colCategoria: "Categoria",
+  colSubcategoria: "Subcategoria",
+  colDescripcion: "Descripcion",
+};
 
-    console.log("Cargando archivo:", excelFile);
+/**
+ * Indica la hoja de la planilla y el archivo de respaldo según la ruta.
+ * @returns {{hoja: string, respaldo: string}}
+ */
+function getDataSource() {
+  const fuente = window.location.pathname.includes('/parador/')
+    ? { hoja: "Chop Chop", respaldo: "menu_parador.xlsx" }
+    : { hoja: "Patio", respaldo: "menu_pehuen.xlsx" };
+  fuente.respaldo = getBasePath() + fuente.respaldo;
+  return fuente;
+}
 
-    const response = await fetch(excelFile + '?v=' + new Date().getTime());
-    if (!response.ok) throw new Error('No se pudo cargar el archivo Excel: ' + excelFile);
+/**
+ * Descarga un archivo .xlsx y lo interpreta.
+ * @param {string} url - Dirección del archivo.
+ * @param {RequestInit} [opciones] - Opciones de fetch.
+ */
+async function fetchWorkbook(url, opciones) {
+  const response = await fetch(url, opciones);
+  if (!response.ok) throw new Error(`respuesta HTTP ${response.status} al pedir ${url}`);
 
-    const arrayBuffer = await response.arrayBuffer();
+  const arrayBuffer = await response.arrayBuffer();
 
-    if (typeof XLSX === 'undefined') {
-      throw new Error('La librería XLSX no está definida. Verifique su conexión a internet.');
-    }
+  if (typeof XLSX === 'undefined') {
+    throw new Error('La librería XLSX no está definida. Verifique su conexión a internet.');
+  }
 
-    const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+  return XLSX.read(arrayBuffer, { type: 'array' });
+}
 
-    // Procesar hoja "menu"
-    const menuData = {};
-    const menuSheet = workbook.Sheets['menu'];
-    if (menuSheet) {
-      const menuRows = XLSX.utils.sheet_to_json(menuSheet);
+/**
+ * Convierte un workbook en la estructura local > categoría > subcategoría.
+ * @param {object} workbook - Workbook de SheetJS.
+ * @param {object} formato - Nombres de hojas y columnas. Si incluye `colCarta`,
+ * solo se usan las descripciones cuyo valor en esa columna sea `carta`.
+ */
+function workbookToMenuData(workbook, formato) {
+  // Procesar hoja de productos
+  const menuData = {};
+  const menuSheet = workbook.Sheets[formato.hojaMenu];
+  if (menuSheet) {
+    const menuRows = XLSX.utils.sheet_to_json(menuSheet);
 
-      menuRows.forEach(row => {
-        const local = row["Local"];
-        const categoria = row["Categoría"];
-        const subcategoria = row["Subcategoría"];
-        const nombre = row["Nombre"];
-        const detalle = row["Detalle"] ? String(row["Detalle"]) : "";
-        let precio = row["Precio"];
+    menuRows.forEach(row => {
+      const local = row["Local"];
+      const categoria = row["Categoría"];
+      const subcategoria = row["Subcategoría"];
+      const nombre = row["Nombre"];
+      const detalle = row["Detalle"] ? String(row["Detalle"]) : "";
+      let precio = row["Precio"];
 
-        if (precio === undefined || precio === null || isNaN(precio)) return;
-        precio = String(parseInt(precio));
+      if (precio === undefined || precio === null || isNaN(precio)) return;
+      precio = String(parseInt(precio));
 
-        if (!menuData[local]) menuData[local] = {};
-        if (!menuData[local][categoria]) menuData[local][categoria] = {};
-        if (!menuData[local][categoria][subcategoria]) {
-          menuData[local][categoria][subcategoria] = { "productos": [] };
-        }
+      if (!menuData[local]) menuData[local] = {};
+      if (!menuData[local][categoria]) menuData[local][categoria] = {};
+      if (!menuData[local][categoria][subcategoria]) {
+        menuData[local][categoria][subcategoria] = { "productos": [] };
+      }
 
-        menuData[local][categoria][subcategoria]["productos"].push({
-          "nombre": nombre,
-          "detalle": detalle,
-          "precio": precio
-        });
+      menuData[local][categoria][subcategoria]["productos"].push({
+        "nombre": nombre,
+        "detalle": detalle,
+        "precio": precio
       });
-    }
+    });
+  }
 
-    // Procesar hoja "descripciones"
-    const descSheet = workbook.Sheets['descripciones'];
-    if (descSheet) {
-      const descRows = XLSX.utils.sheet_to_json(descSheet);
+  // Procesar hoja de descripciones
+  const descSheet = workbook.Sheets[formato.hojaDescripciones];
+  if (descSheet) {
+    const descRows = XLSX.utils.sheet_to_json(descSheet);
 
-      descRows.forEach(row => {
-        const categoria = row["Categoria"];
-        const subcategoria = row["Subcategoria"];
-        const descripcion = row["Descripcion"];
+    descRows.forEach(row => {
+      if (formato.colCarta && row[formato.colCarta] !== formato.carta) return;
 
-        const isSubEmpty = !subcategoria || subcategoria === "";
+      const categoria = row[formato.colCategoria];
+      const subcategoria = row[formato.colSubcategoria];
+      const descripcion = row[formato.colDescripcion];
 
-        for (const localKey in menuData) {
-          if (menuData[localKey][categoria]) {
-            if (isSubEmpty) {
-              menuData[localKey][categoria]["descripcion"] = descripcion;
-            } else if (menuData[localKey][categoria][subcategoria]) {
-              menuData[localKey][categoria][subcategoria]["descripcion"] = descripcion;
-            }
+      const isSubEmpty = !subcategoria || subcategoria === "";
+
+      for (const localKey in menuData) {
+        if (menuData[localKey][categoria]) {
+          if (isSubEmpty) {
+            menuData[localKey][categoria]["descripcion"] = descripcion;
+          } else if (menuData[localKey][categoria][subcategoria]) {
+            menuData[localKey][categoria][subcategoria]["descripcion"] = descripcion;
           }
         }
-      });
-    }
+      }
+    });
+  }
 
-    return menuData;
+  return menuData;
+}
 
+/**
+ * Lee el menú desde la planilla. Lanza un error si no responde a tiempo,
+ * si falta la hoja o si no contiene productos.
+ * @param {string} hoja - Hoja de productos a leer.
+ */
+async function loadFromSheet(hoja) {
+  const controller = new AbortController();
+  // El límite abarca la descarga completa, incluido el cuerpo de la respuesta
+  const timer = setTimeout(() => controller.abort(), SHEET_TIMEOUT_MS);
+  try {
+    const workbook = await fetchWorkbook(SHEET_URL, { signal: controller.signal });
+    if (!workbook.Sheets[hoja]) throw new Error(`falta la hoja "${hoja}"`);
+
+    const data = workbookToMenuData(workbook, { ...FORMATO_PLANILLA, hojaMenu: hoja, carta: hoja });
+    if (Object.keys(data).length === 0) throw new Error(`la hoja "${hoja}" no tiene productos`);
+
+    return data;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("tiempo de espera agotado");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loadMenuData() {
+  const { hoja, respaldo } = getDataSource();
+
+  try {
+    return await loadFromSheet(hoja);
+  } catch (error) {
+    console.warn("Planilla no disponible, se usa el respaldo local:", error.message);
+  }
+
+  try {
+    console.log("Cargando archivo:", respaldo);
+    const workbook = await fetchWorkbook(respaldo + '?v=' + new Date().getTime());
+    return workbookToMenuData(workbook, FORMATO_RESPALDO);
   } catch (error) {
     console.error("Error cargando menu data:", error);
     return null;
@@ -811,39 +880,44 @@ function getBasePath() {
 }
 
 async function init() {
-  setupLoader();
+  const hideLoader = setupLoader();
 
-  // Fix paths in backgroundImages
-  const basePath = getBasePath();
-  for (const key in backgroundImages) {
-    backgroundImages[key] = basePath + backgroundImages[key];
-  }
+  try {
+    // Fix paths in backgroundImages
+    const basePath = getBasePath();
+    for (const key in backgroundImages) {
+      backgroundImages[key] = basePath + backgroundImages[key];
+    }
 
-  const data = await loadMenuData();
-  if (data) {
-    window.menuData = data; // Assign to global for compatibility
-    renderNavegacion();
-    renderSecciones();
+    const data = await loadMenuData();
+    if (data) {
+      window.menuData = data; // Assign to global for compatibility
+      renderNavegacion();
+      renderSecciones();
 
-    setTimeout(setupIntersectionObserver, 500);
-    enableCarouselSnap(categoriasDiv);
-    enableCarouselSnap(subcategoriasDiv);
+      setTimeout(setupIntersectionObserver, 500);
+      enableCarouselSnap(categoriasDiv);
+      enableCarouselSnap(subcategoriasDiv);
 
-    // Check overflow after rendering
-    setTimeout(() => {
-      document.querySelectorAll(".nombre").forEach(el => {
-        if (isTextOverflowing(el)) {
-          reducirTexto(el);
-          el.classList.add("desbordado");
-        }
-      });
+      // Check overflow after rendering
+      setTimeout(() => {
+        document.querySelectorAll(".nombre").forEach(el => {
+          if (isTextOverflowing(el)) {
+            reducirTexto(el);
+            el.classList.add("desbordado");
+          }
+        });
 
-      document.querySelectorAll(".detalle").forEach(el => {
-        if (isTextOverflowing(el)) {
-          el.classList.add("desbordado");
-        }
-      });
-    }, 100);
+        document.querySelectorAll(".detalle").forEach(el => {
+          if (isTextOverflowing(el)) {
+            el.classList.add("desbordado");
+          }
+        });
+      }, 100);
+    }
+  } finally {
+    // Se oculta con el menú ya dibujado, o ante cualquier falla
+    hideLoader();
   }
 }
 
